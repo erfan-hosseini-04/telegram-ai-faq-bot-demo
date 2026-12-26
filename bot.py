@@ -28,6 +28,7 @@ Never hardcode or commit tokens or API keys.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -53,6 +54,17 @@ HANDOFF_MESSAGE = (
     "see common topics."
 )
 
+NO_ADMIN_MESSAGE = (
+    "I don't have an answer for that, and no admin is connected to this "
+    "demo. Try /faq to see common topics."
+)
+ADMIN_REQUEST_MESSAGE = "I've passed your request to an admin."
+GREETINGS = {"hi", "hello", "hey", "thanks", "thank you"}
+NO_ANSWER = "NO_ANSWER"
+MAX_QUESTION = 500
+MAX_PER_WINDOW, WINDOW_SECONDS = 10, 600
+_recent: dict = {}
+
 HELP_TEXT = (
     "Demo support bot. Ask a question in plain text, or use:\n"
     "/faq - list common topics\n"
@@ -62,7 +74,11 @@ HELP_TEXT = (
 
 
 def tokenize(text: str) -> list[str]:
-    return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in STOPWORDS]
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    # Crude plural stripping so that "prices" matches "price".
+    words = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w
+             for w in words]
+    return [w for w in words if w not in STOPWORDS]
 
 
 class FaqIndex:
@@ -172,8 +188,8 @@ def llm_answer(question: str, faq_entries: list[dict]) -> str | None:
         "messages": [
             {"role": "system", "content": (
                 "You are a support assistant. Answer briefly using only this FAQ "
-                "knowledge base. If it does not cover the question, say an admin "
-                f"will follow up in writing.\n\nFAQ:\n{context}")},
+                "knowledge base. If it does not cover the question, reply with "
+                f"exactly {NO_ANSWER}.\n\nFAQ:\n{context}")},
             {"role": "user", "content": question},
         ],
         "temperature": 0.2,
@@ -189,8 +205,9 @@ def llm_answer(question: str, faq_entries: list[dict]) -> str | None:
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         text = data["choices"][0]["message"]["content"].strip()
-        return text or None
-    except (urllib.error.URLError, KeyError, IndexError, ValueError, TimeoutError):
+        return None if not text or NO_ANSWER in text else text
+    except (OSError, http.client.HTTPException, KeyError, IndexError,
+            TypeError, AttributeError, ValueError):
         return None
 
 
@@ -218,29 +235,57 @@ def answer_question(question: str, index: FaqIndex, *,
             "score": score, "faq_id": entry.get("id") if entry else None}
 
 
-def handle_message(text: str, index: FaqIndex, *,
-                   chat_id: int | str | None = None,
-                   admin_chat_id: str | None = None,
-                   db_path: str | Path | None = None) -> str:
-    text = (text or "").strip()
+def allow(chat_id, now: float | None = None) -> bool:
+    """Per-chat limit: protects the admin from spam and the API bill."""
+    now = time.monotonic() if now is None else now
+    hits = [t for t in _recent.get(chat_id, []) if now - t < WINDOW_SECONDS]
+    allowed = len(hits) < MAX_PER_WINDOW
+    if allowed:
+        hits.append(now)
+    _recent[chat_id] = hits
+    return allowed
+
+
+def respond(text: str, index: FaqIndex, *,
+            chat_id: int | str | None = None,
+            admin_chat_id: str | None = None,
+            db_path: str | Path | None = None) -> tuple[str, bool]:
+    """Return (reply, whether the admin must be alerted)."""
+    text = (text or "").strip()[:MAX_QUESTION]
     command = text.split()[0].lower().split("@")[0] if text.startswith("/") else ""
-    if command in ("/start", "/help"):
-        return "Hi! " + HELP_TEXT if command == "/start" else HELP_TEXT
+    is_admin = bool(admin_chat_id) and str(chat_id) == str(admin_chat_id)
+    if command == "/start":
+        return "Hi! " + HELP_TEXT, False
+    if command == "/help" or not text:
+        return HELP_TEXT, False
     if command == "/faq":
         topics = "\n".join(f"• {e['question']}" for e in index.entries)
-        return "Common topics — just ask in plain text:\n" + topics
+        return "Common topics — just ask in plain text:\n" + topics, False
+    if command == "/admin" and is_admin:
+        rows = recent_unanswered(db_path=db_path)
+        if not rows:
+            return "No unanswered questions logged yet.", False
+        lines = [f"[{r[0]}] chat {r[1]} (score {r[3]:.2f}): {r[2][:200]}" for r in rows]
+        return ("Recent unanswered questions:\n" + "\n".join(lines))[:4000], False
+    if text.lower().strip(" !.") in GREETINGS:
+        return "Hi! Ask me a question, or send /faq.", False
+    if not allow(chat_id):
+        return "Too many messages. Please try again in a few minutes.", False
     if command == "/admin":
-        if admin_chat_id and str(chat_id) == str(admin_chat_id):
-            rows = recent_unanswered(db_path=db_path)
-            if not rows:
-                return "No unanswered questions logged yet."
-            lines = [f"[{r[0]}] chat {r[1]} (score {r[3]:.2f}): {r[2]}" for r in rows]
-            return "Recent unanswered questions:\n" + "\n".join(lines)
         log_unanswered(text, chat_id, 0.0, db_path=db_path)
-        return "An admin has been notified and will reply here in writing."
-    if not text:
-        return HELP_TEXT
-    return answer_question(text, index, chat_id=chat_id, db_path=db_path)["text"]
+        if not admin_chat_id:
+            return NO_ADMIN_MESSAGE, False
+        return ADMIN_REQUEST_MESSAGE, True
+    result = answer_question(text, index, chat_id=chat_id, db_path=db_path)
+    if result["source"] != "handoff":
+        return result["text"], False
+    if not admin_chat_id:
+        return NO_ADMIN_MESSAGE, False
+    return result["text"], True
+
+
+def handle_message(text: str, index: FaqIndex, **kwargs) -> str:
+    return respond(text, index, **kwargs)[0]
 
 
 # --- Minimal Telegram long-polling (standard library only) ---
@@ -254,6 +299,37 @@ def telegram_call(token: str, method: str, payload: dict) -> dict:
     )
     with urllib.request.urlopen(req, timeout=40) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def send(token: str, chat_id: int | str, text: str) -> None:
+    telegram_call(token, "sendMessage", {"chat_id": chat_id, "text": text[:4000]})
+
+
+def process(token: str, update: dict, index: FaqIndex,
+            admin_chat_id: str | None) -> None:
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id, text = chat.get("id"), message.get("text", "")
+    if chat_id is None or not text or chat.get("type", "private") != "private":
+        return
+    # Admin answers a customer with: /reply <chat_id> <message>
+    if admin_chat_id and str(chat_id) == admin_chat_id:
+        match = re.match(r"/reply\s+(\d+)\s+(.+)", text, re.DOTALL)
+        if match:
+            send(token, match[1], "Admin: " + match[2])
+            send(token, chat_id, "Sent.")
+            return
+    reply, alert = respond(text, index, chat_id=chat_id,
+                           admin_chat_id=admin_chat_id)
+    # Alert first, so a customer who blocked the bot can't stop it.
+    if alert:
+        try:
+            send(token, admin_chat_id,
+                 f"Question from chat {chat_id}: {text[:MAX_QUESTION]}\n\n"
+                 f"Answer with: /reply {chat_id} your message")
+        except (OSError, ValueError) as exc:
+            print(f"Admin alert failed: {exc}", file=sys.stderr)
+    send(token, chat_id, reply)
 
 
 def main() -> int:
@@ -271,25 +347,13 @@ def main() -> int:
                                  {"offset": offset, "timeout": 30})
             for update in data.get("result", []):
                 offset = update["update_id"] + 1
-                message = update.get("message") or {}
-                chat_id = (message.get("chat") or {}).get("id")
-                text = message.get("text", "")
-                if chat_id is None or not text:
-                    continue
-                reply = handle_message(text, index, chat_id=chat_id,
-                                       admin_chat_id=admin_chat_id)
-                telegram_call(token, "sendMessage",
-                              {"chat_id": chat_id, "text": reply})
-                # Alert the admin about handoffs.
-                if (admin_chat_id and str(chat_id) != str(admin_chat_id)
-                        and reply == HANDOFF_MESSAGE):
-                    telegram_call(token, "sendMessage", {
-                        "chat_id": admin_chat_id,
-                        "text": f"Unanswered question from chat {chat_id}: {text}",
-                    })
+                try:
+                    process(token, update, index, admin_chat_id)
+                except Exception as exc:  # one bad update must not stop the rest
+                    print(f"Update failed: {exc!r}", file=sys.stderr)
         except KeyboardInterrupt:
             return 0
-        except Exception as exc:  # keep the demo alive on transient errors
+        except (OSError, ValueError) as exc:
             print(f"Polling error: {exc}", file=sys.stderr)
             time.sleep(3)
 
