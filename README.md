@@ -6,6 +6,25 @@ Answers common customer questions instantly. When it has no confident answer, it
 
 ![Telegram FAQ Bot Demo cover](cover-square.png)
 
+## Live demo
+
+Try the combined live demo bot: https://t.me/erfan_bot_demo_bot — clearly labeled demo, fictional business, no real customer data.
+
+## What a client version includes
+
+- Answers from your FAQ/docs in seconds, with official links where relevant
+- Human handoff: unanswered questions go to you in Telegram, you reply from Telegram
+- Unanswered-question log so your FAQ improves from real demand
+- Optional AI fallback using your content, only if you approve the provider and cost
+
+| Package | Scope | Starting price |
+| --- | --- | --- |
+| Starter | Up to ~15 FAQ answers, menu, admin handoff | 80 USDT |
+| Standard | Larger FAQ, logging, reports, custom flows | 220 USDT |
+| Premium | Docs/API/AI integration, multi-step support workflow | 450 USDT |
+
+Final price and delivery time are confirmed in writing after scope. Milestone payment in USDT/USDC. Text-only, asynchronous communication.
+
 ## Try it
 
 | Send | What happens |
