@@ -1,5 +1,8 @@
 # Telegram AI/FAQ Support Bot Demo
 
+![Telegram AI FAQ Bot Demo cover](cover-square.png)
+
+
 A clearly labeled **demo project, not client work**. It shows a small,
 testable Telegram support bot for online and crypto businesses: instant
 answers from a local FAQ knowledge base, an honest admin handoff when the
@@ -72,3 +75,8 @@ python3 -m unittest test_bot -v
 Starter FAQ/menu bots, support/order flows with admin notifications and
 reports, and API/AI integrations can be scoped in writing before work
 starts. Communication is text-only and asynchronous.
+
+
+## License
+
+MIT
